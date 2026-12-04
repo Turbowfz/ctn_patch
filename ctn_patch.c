@@ -1028,13 +1028,19 @@ static int ctn_chain_swap_in(void)
 	synchronize_rcu();
 	ret = ctn_chain_verify((void *)ctn_chain_sched_hook, (void *)victim_hook);
 	if (ret) {
+		int restore = 0;
+
 		/* 复核失败：尽力恢复厂商回调，再交还自引用。 */
 		if (tracepoint_probe_register_prio(&__tracepoint_sched_switch,
-						   (void *)victim_hook, NULL,
-						   CTN_CHAIN_PRIORITY))
+					   (void *)victim_hook, NULL,
+					   CTN_CHAIN_PRIORITY))
 			pr_err("ctn_patch: vendor sched hook restore failed %d\n", ret);
 		else
-			ret = ctn_chain_verify((void *)victim_hook, (void *)ctn_chain_sched_hook);
+			restore = ctn_chain_verify((void *)victim_hook,
+				(void *)ctn_chain_sched_hook);
+		/* 回滚成功也只是回到原状，本次注册仍然失败，必须保留原始错误。 */
+		if (restore)
+			pr_err("ctn_patch: vendor hook rollback verify failed %d\n", restore);
 		module_put(THIS_MODULE);
 		goto fail_unregister;
 	}
@@ -1061,23 +1067,57 @@ static int ctn_chain_swap_out(void)
 	if (!chain_swapped)
 		return 0;
 	smp_store_release(&chain_active, false);
+	/*
+	 * 第一步只移除自己的回调；失败说明厂商回调从未被移除，
+	 * 保持原状即可重试，绝不在此处再注册厂商回调（会留下重复条目）。
+	 */
 	ret = tracepoint_probe_unregister(&__tracepoint_sched_switch,
 					  (void *)ctn_chain_sched_hook, NULL);
+	if (ret) {
+		if (!tracepoint_probe_register(&__tracepoint_sched_switch,
+					       (void *)ctn_chain_sched_hook, NULL))
+			smp_store_release(&chain_active, true);
+		pr_err("ctn_patch: own hook removal failed %d; unload retained\n", ret);
+		return ret;
+	}
 	synchronize_rcu();
 	ret = tracepoint_probe_register_prio(&__tracepoint_sched_switch,
 					     (void *)chain_victim_hook, NULL,
 					     CTN_CHAIN_PRIORITY);
 	if (ret) {
-		/* 恢复失败：重新激活自己的回调并保留自引用。 */
+		int back;
+
+		/* 厂商回调恢复失败：装回自己的并复核，避免产生重复的厂商条目。 */
 		if (!tracepoint_probe_register(&__tracepoint_sched_switch,
 					       (void *)ctn_chain_sched_hook, NULL))
+			back = ctn_chain_verify((void *)ctn_chain_sched_hook, NULL);
+		else
+			back = -EIO;
+		/* 只有确认自己的回调在位才重新激活；否则保持停用，停止可安全重试。 */
+		if (!back)
 			smp_store_release(&chain_active, true);
 		pr_err("ctn_patch: vendor hook restore failed %d; unload retained\n", ret);
-		return ret ?: -EIO;
+		return ret;
 	}
 	synchronize_rcu();
 	ret = ctn_chain_verify((void *)chain_victim_hook, (void *)ctn_chain_sched_hook);
 	if (ret) {
+		int undone, back;
+
+		/* 厂商条目已登记但复核不过：撤回它，再装回自己的回调保持可重试。 */
+		undone = tracepoint_probe_unregister(&__tracepoint_sched_switch,
+					  (void *)chain_victim_hook, NULL);
+		synchronize_rcu();
+		if (!undone &&
+			!tracepoint_probe_register(&__tracepoint_sched_switch,
+					       (void *)ctn_chain_sched_hook, NULL))
+			back = ctn_chain_verify((void *)ctn_chain_sched_hook, NULL);
+		else
+			back = -EIO;
+		if (!back)
+			smp_store_release(&chain_active, true);
+		else
+			pr_err("ctn_patch: rollback to own hook failed; chain inactive\n");
 		pr_err("ctn_patch: vendor hook verify failed %d; unload retained\n", ret);
 		return ret;
 	}
@@ -1203,8 +1243,11 @@ static int ctn_control_set(const char *value, const struct kernel_param *kp)
 		return 0;
 	WRITE_ONCE(chain_stopping, true);
 	cancel_delayed_work_sync(&chain_work);
-	unregister_kretprobe(&registry_probe);
-	chain_probe_on = false;
+	/* 从未注册成功的探针不反注册：内核虽容忍，语义上不该发生。 */
+	if (chain_probe_on) {
+		unregister_kretprobe(&registry_probe);
+		chain_probe_on = false;
+	}
 	ret = ctn_chain_swap_out();
 	WRITE_ONCE(chain_stopping, false);
 	return ret;
@@ -1615,7 +1658,7 @@ module_exit(ctn_patch_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Turbo");
 MODULE_DESCRIPTION("Add /proc/game_opt/task_boost/critical_task_name for verified Oplus 6.1 game_opt");
-MODULE_VERSION("3.3");
+MODULE_VERSION("3.4");
 MODULE_INFO(ctn_profile, CTN_PROFILE_ID);
 MODULE_INFO(ctn_build_id, CTN_BUILD_ID);
 MODULE_SOFTDEP("pre: " VICTIM_MODULE);
