@@ -158,6 +158,25 @@ static void test_match_identity(void)
 	       "tgid mismatch rejected");
 	expect(ctn_chain_match(&config, &binding, &t1, 2, 3, true) == 1u,
 	       "slot1 never claims slot0-only binding");
+
+	/*
+	 * 热路径必须按槽取位消费。只判非零会让槽1线程被计入槽0，
+	 * 导致槽0真实线程漏计（v3.4 及更早的实际缺陷）。
+	 */
+	expect(ctn_chain_match_slot(&config, &binding, &t1, 0, 2, 3, true),
+	       "slot0 binding matches in slot0");
+	expect(!ctn_chain_match_slot(&config, &binding, &t1, 1, 2, 3, true),
+	       "slot0 binding must not match in slot1");
+
+	binding.tasks[1] = make_task(44, "RenderThread");
+	binding.tasks[1].tgid = binding.tgid;
+	{
+		struct ctn_chain_task render = binding.tasks[1];
+		expect(ctn_chain_match_slot(&config, &binding, &render, 1, 2, 3, true),
+		       "slot1 binding matches in slot1");
+		expect(!ctn_chain_match_slot(&config, &binding, &render, 0, 2, 3, true),
+		       "slot1 binding must not match in slot0 (regression)");
+	}
 }
 
 static void test_account_official_semantics(void)
@@ -179,8 +198,16 @@ static void test_account_official_semantics(void)
 	expect(sample.blocked_ns == 30 && sample.running == 1 && sample.cpu == 5,
 	       "next accumulates blocked and cpu");
 	/* clock 倒退：整次丢弃。 */
-	expect(ctn_chain_account(&sample, 100, 0, true, 0) == false, "clock rollback rejected");
-	expect(sample.end_ns == 180, "rollback leaves end unchanged");
+	/* 官方语义：倒退时不累计，但仍以当前时间重设基准，避免长期卡死。 */
+	{
+		ctn_chain_u64 run_before = sample.running_ns;
+		ctn_chain_u64 block_before = sample.blocked_ns;
+		expect(ctn_chain_account(&sample, 100, 0, true, 0) == false,
+		       "clock rollback rejected");
+		expect(sample.end_ns == 100, "rollback rebases end to now");
+		expect(sample.running_ns == run_before && sample.blocked_ns == block_before,
+		       "rollback does not accumulate");
+	}
 	/* 饱和。 */
 	sample.running_ns = CTN_CHAIN_U64_MAX - 5;
 	sample.window_running_ns = CTN_CHAIN_U64_MAX - 1;

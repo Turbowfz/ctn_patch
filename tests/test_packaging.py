@@ -397,7 +397,7 @@ class PackagingTests(unittest.TestCase):
         text = data.decode("utf-8")
         sections = re.split(r"(?m)(?=^CTN Patch )", text)
         sections = [section for section in sections if section.strip()]
-        self.assertEqual(len(sections), 18)
+        self.assertEqual(len(sections), 19)
         for section in sections:
             self.assertLessEqual(len(section.encode("utf-8")), 2048)
             bullets = [line for line in section.splitlines() if line.startswith("- ")]
@@ -970,7 +970,9 @@ class RuntimeShellTests(unittest.TestCase):
 
     def test_install_failure_reason_is_visible_in_manager_stdout(self):
         cases = (
-            ({"MOCK_RELEASE": "6.1.142-android14-11-o-other"}, "当前内核暂不支持", None),
+            ({"MOCK_RELEASE": "6.1.142-android14-11-o-other"}, "没有内置对应模块", None),
+            ({"MOCK_RELEASE": "6.1.118-android14-11-o-other"}, "没有内置对应模块", None),
+            ({"MOCK_RELEASE": "6.2.1-android15-11-o-other"}, "内核大版本不支持", None),
             ({"MOCK_ARCH": "x86_64"}, "CPU 架构不匹配", None),
             ({"MOCK_PAGE": "16384"}, "内存页大小不匹配或无法读取", None),
             ({"MOCK_GETCONF_FAIL": "1"}, "内存页大小不匹配或无法读取", None),
@@ -1012,6 +1014,16 @@ class RuntimeShellTests(unittest.TestCase):
         self.assertIn("[注意] 文件与兼容性：内核 6.1.157，完整版本未在实测名单", result.stdout)
         self.assertNotIn("完整内核版本尚未核验", result.stdout)
         self.assertNotIn("insmod", self.events())
+
+    def test_vendor_without_ctb_interface_is_refused(self):
+        # 6.1.118 等早期内核的 game_opt 没有 task_boost/ct_enable，装上也不能生效。
+        (self.enable).unlink()
+        result = self.run_script("customize.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("没有 CTB 功能", result.stdout)
+        self.assertIn("处理：", result.stdout)
+        self.assertNotIn("insmod", self.events())
+        self.assertFalse(self.runtime.exists())
 
     def test_install_never_uses_loaded_old_module_as_compatibility_evidence(self):
         self.loaded(legacy=True)

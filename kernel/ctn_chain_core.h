@@ -69,8 +69,12 @@ static inline int ctn_chain_parse(const char *input, size_t count,
 	ret = ctn_parse_names(input, count, next.names);
 	if (ret)
 		return ret;
-	for (i = 0; i < CT_NUM; i++)
-		next.length[i] = (unsigned int)strlen(next.names[i]);
+	for (i = 0; i < CT_NUM; i++) {
+		size_t length = strlen(next.names[i]);
+		if (length >= CTN_COMM_LEN)
+			return -ENAMETOOLONG;
+		next.length[i] = (unsigned int)length;
+	}
 	*out = next;
 	return 0;
 }
@@ -197,6 +201,24 @@ static inline unsigned int ctn_chain_match(const struct ctn_chain_config *config
 	return 0;
 }
 
+/*
+ * 热路径按“当前槽”消费掩码。
+ * ctn_chain_match() 返回的是位掩码（槽0=0x1，槽1=0x2），调用方必须按槽取位，
+ * 不能把非零当成“当前槽命中”，否则槽1的线程会被同时计入两个槽。
+ */
+static inline bool ctn_chain_match_slot(const struct ctn_chain_config *config,
+					const struct ctn_chain_binding *binding,
+					const struct ctn_chain_task *task,
+					unsigned int slot,
+					ctn_chain_u64 generation,
+					ctn_chain_u64 epoch, bool enabled)
+{
+	if (slot >= CT_NUM)
+		return false;
+	return (ctn_chain_match(config, binding, task, generation, epoch, enabled) &
+		(1U << slot)) != 0;
+}
+
 static inline bool ctn_chain_advance(ctn_chain_u64 *counter)
 {
 	if (*counter == CTN_CHAIN_U64_MAX)
@@ -222,8 +244,13 @@ static inline bool ctn_chain_account(struct ctn_chain_time *sample,
 {
 	ctn_chain_u64 delta, start;
 
-	if (!sample || !now_ns || now_ns < sample->end_ns)
+	if (!sample || !now_ns)
 		return false;
+	/* 时钟倒退：本次不累计，但按官方语义仍以当前时间重设基准，避免长期卡死。 */
+	if (now_ns < sample->end_ns) {
+		sample->end_ns = now_ns;
+		return false;
+	}
 	if (sample->end_ns) {
 		delta = now_ns - sample->end_ns;
 		if (is_prev) {

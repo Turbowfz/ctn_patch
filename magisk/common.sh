@@ -181,6 +181,16 @@ ctn_read_metadata() {
     esac
 }
 
+# 列出本包实际内置的内核目录，用于失败提示。
+ctn_bundled_kernels() {
+	local list entry out=
+    list=$(ls -1 "$MODDIR/kernels" 2>/dev/null) || list=
+    for entry in $list; do
+        case "$entry" in 6.1.*) out="$out $entry" ;; esac
+    done
+    printf '%s\n' "${out# }"
+}
+
 # Compatibility gate: numeric kernel series plus package file identity. The
 # vendor image bytes are recorded in metadata but not gated here; the kernel
 # module verifies vendor symbols, sizes, sections and module state at load.
@@ -192,9 +202,16 @@ ctn_select() {
         ctn_fail '无法读取当前内核版本' '请确认 uname 命令可用，并保存安装详细日志。' 'kernel release lookup failed'; return 1;
     }
     CTN_SELECTED_PROFILE=${CTN_RELEASE%%-*}
-    case "$CTN_SELECTED_PROFILE" in 6.1.141|6.1.157) ;; *)
-        ctn_fail '当前内核暂不支持' "本包仅支持 6.1.141 / 6.1.157 内核；当前为 $CTN_RELEASE。" "unsupported kernel: $CTN_RELEASE (no insmod probing)"; return 1 ;;
+    # 先看内核大版本：只接受 6.1 系列，不再写死具体小版本。
+    case "$CTN_RELEASE" in
+        6.1.*) ;;
+        *) ctn_fail '内核大版本不支持' "本模块仅支持 6.1 系列内核；当前为 $CTN_RELEASE。" "unsupported kernel major: $CTN_RELEASE"; return 1 ;;
     esac
+    # 大版本通过后仍要求本包内置该精确版本的 KO；绝不跨版本猜用别的 KO。
+    CTN_KERNEL_DIR="$MODDIR/kernels/$CTN_SELECTED_PROFILE"
+    [ -d "$CTN_KERNEL_DIR" ] && [ ! -L "$CTN_KERNEL_DIR" ] || {
+        ctn_fail '当前 6.1 内核版本没有内置对应模块' "本包内置：$(ctn_bundled_kernels)；请换用含该版本 KO 的包，或提供完整 uname -r 和厂商 game_opt 文件。" "no bundled profile for kernel: $CTN_RELEASE"; return 1;
+    }
     [ "$(uname -m)" = aarch64 ] || {
         ctn_fail 'CPU 架构不匹配' '此模块仅支持 ARM64 手机，不能在其他架构强行加载。' 'requires aarch64'; return 1;
     }
@@ -202,7 +219,6 @@ ctn_select() {
     [ "$CTN_ACTUAL_PAGE_SIZE" = 4096 ] || {
         ctn_fail '内存页大小不匹配或无法读取' '当前构建仅支持 4096 字节页；请检查 getconf 命令或提供设备基线。' 'requires verified 4096-byte pages'; return 1;
     }
-    CTN_KERNEL_DIR="$MODDIR/kernels/$CTN_SELECTED_PROFILE"
     CTN_KO="$CTN_KERNEL_DIR/ctn_patch.ko"
     ctn_read_metadata "$CTN_KERNEL_DIR/metadata.prop" || {
         ctn_fail '当前内核的模块清单缺失或损坏' '请重新下载完整 ZIP，不要混用旧版 KO 和新版脚本。' 'selected profile metadata validation failed'; return 1;
@@ -240,6 +256,11 @@ ctn_select() {
     [ "$found" = 1 ] || {
         ctn_fail '未找到可读的厂商 game_opt 模块' '请提供设备的 vendor / vendor_dlkm 模块路径，当前不支持强行加载。' 'no real allowlisted vendor KO is readable'; return 1;
     }
+    # 功能存在性：6.1.118 等早期 6.1 内核没有 CTB，本模块在其上没有可补对象。
+    # 仅在 /proc/game_opt 已挂载时判断；未挂载时不误判，交给 insmod 阶段的对象校验兜底。
+    if [ -d "$CTN_PROC/game_opt" ] && [ ! -e "$CTN_ENABLE" ]; then
+        ctn_fail '当前内核的 game_opt 没有 CTB 功能' '该内核未提供 critical_task / ct_enable 接口，装上也无法生效；请勿安装。' "vendor game_opt lacks ctb interface: $CTN_RELEASE"; return 1;
+    fi
     ctn_note "profile=$CTN_PROFILE kernel=$CTN_RELEASE vendor=$CTN_VENDOR_FILE package=$CTN_PACKAGE_MODE runtime_test=$CTN_RUNTIME_VERIFICATION release_verified=$CTN_RELEASE_VERIFIED"
 }
 

@@ -85,7 +85,7 @@ extern struct tracepoint __tracepoint_sched_switch;
 #define PROBE_MAX_TRIES		60
 #define CT_SYMBOL_NAME_LEN	128
 #define CHAIN_MAX_FUNCS		32
-#define CHAIN_MAX_CANDIDATES	32
+#define CHAIN_MAX_CANDIDATES	MAX_TID_COUNT
 #define CHAIN_POLL_MS		1000
 
 struct rrt_entry {
@@ -134,6 +134,8 @@ static void ctn_task_unref(struct task_struct *task)
 static bool chain_swapped;
 static bool chain_active;
 static bool chain_stopping;
+/* 事件触发的“立即重建”请求：work 正在运行时 mod_ 会先挂起再被尾部覆盖，故用标志传递。 */
+static bool chain_rebind_now;
 static bool chain_probe_on;
 static DEFINE_RAW_SPINLOCK(chain_lock);
 static u64 chain_generation = 1;
@@ -767,8 +769,19 @@ static int ctn_chain_collect(struct ctn_chain_task *candidates, unsigned int max
 			candidate.tgid = READ_ONCE(task->tgid);
 			memcpy(candidate.comm, task->comm, sizeof(candidate.comm));
 			if (candidate.pid == row.pid && ctn_chain_task_valid(&candidate)) {
-				ctn_task_ref(task);
-				candidates[kept++] = candidate;
+				unsigned int j;
+				bool duplicate = false;
+
+				/* 同一 task 在登记表出现多行时只保留一份，否则会重复取引用。 */
+				for (j = 0; j < kept; j++)
+					if (candidates[j].token == candidate.token) {
+						duplicate = true;
+						break;
+					}
+				if (!duplicate) {
+					ctn_task_ref(task);
+					candidates[kept++] = candidate;
+				}
 			}
 		}
 		rcu_read_unlock();
@@ -782,7 +795,8 @@ static int ctn_chain_collect(struct ctn_chain_task *candidates, unsigned int max
  * 发布新绑定。tasks 里的引用随结构移交：同 token 的引用立即归还一份，
  * 被替换的旧任务引用在宽限期后才释放。
  */
-static void ctn_chain_publish(struct ctn_chain_task tasks[CT_NUM], int tgid)
+static void ctn_chain_publish(struct ctn_chain_task tasks[CT_NUM], int tgid,
+			       u64 generation, u64 epoch)
 {
 	struct ctn_chain_task previous[CT_NUM];
 	bool keep[CT_NUM] = { false, false };
@@ -796,8 +810,9 @@ static void ctn_chain_publish(struct ctn_chain_task tasks[CT_NUM], int tgid)
 		chain_binding.tasks[i] = tasks[i];
 	}
 	chain_binding.tgid = tgid;
-	chain_binding.generation = chain_generation;
-	chain_binding.epoch = chain_epoch;
+	/* 使用采集开始时的代数/epoch；期间发生改名或登记写入时，绑定立即失效。 */
+	chain_binding.generation = generation;
+	chain_binding.epoch = epoch;
 	raw_spin_unlock_irqrestore(&chain_lock, flags);
 	for (i = 0; i < CT_NUM; i++) {
 		if (keep[i])
@@ -814,9 +829,15 @@ static void ctn_chain_publish(struct ctn_chain_task tasks[CT_NUM], int tgid)
 static void ctn_chain_clear(void)
 {
 	struct ctn_chain_task empty[CT_NUM];
+	unsigned long flags;
+	u64 generation, epoch;
 
+	raw_spin_lock_irqsave(&chain_lock, flags);
+	generation = chain_generation;
+	epoch = chain_epoch;
+	raw_spin_unlock_irqrestore(&chain_lock, flags);
 	memset(empty, 0, sizeof(empty));
-	ctn_chain_publish(empty, -1);
+	ctn_chain_publish(empty, -1, generation, epoch);
 }
 
 static void ctn_chain_drop_extra(struct ctn_chain_task *candidates, unsigned int count,
@@ -841,12 +862,14 @@ static void ctn_chain_rebind_work(struct work_struct *work)
 {
 	struct ctn_chain_selection selection;
 	struct ctn_chain_binding next;
-	struct ctn_chain_task candidates[CHAIN_MAX_CANDIDATES];
+	/* 与登记表上限一致；delayed_work 串行执行，可安全复用静态缓冲。 */
+	static struct ctn_chain_task candidates[CHAIN_MAX_CANDIDATES];
 	struct ctn_chain_task chosen[CT_NUM];
 	struct ctn_chain_config config;
 	unsigned int count = 0, i;
 	int group = -1, ret;
 	unsigned long flags;
+	u64 generation, epoch;
 
 	(void)work;
 	if (READ_ONCE(chain_stopping) || !smp_load_acquire(&patch_ready) ||
@@ -855,6 +878,8 @@ static void ctn_chain_rebind_work(struct work_struct *work)
 	ctn_registry_probe_monitor();
 	raw_spin_lock_irqsave(&chain_lock, flags);
 	config = chain_config;
+	generation = chain_generation;
+	epoch = chain_epoch;
 	raw_spin_unlock_irqrestore(&chain_lock, flags);
 
 	if (WARN_ON_ONCE(!ctn_chain_config_valid(&config)))
@@ -880,13 +905,34 @@ static void ctn_chain_rebind_work(struct work_struct *work)
 	/* 官方在无候选时保留旧 PID；这里收敛为清空，避免沿用上一局身份。 */
 	if (group <= 0)
 		memset(chosen, 0, sizeof(chosen));
-	ctn_chain_publish(chosen, group > 0 ? group : -1);
+	/* 采集期间配置或登记代次已变化：不发布旧快照，立即重新采集。 */
+	raw_spin_lock_irqsave(&chain_lock, flags);
+	if (chain_generation != generation || chain_epoch != epoch) {
+		raw_spin_unlock_irqrestore(&chain_lock, flags);
+		/* 未发布，归还本轮采集的全部任务引用后立即重采。 */
+		memset(chosen, 0, sizeof(chosen));
+		ctn_chain_drop_extra(candidates, count, chosen);
+		WRITE_ONCE(chain_rebind_now, true);
+		goto reschedule;
+	}
+	raw_spin_unlock_irqrestore(&chain_lock, flags);
+	ctn_chain_publish(chosen, group > 0 ? group : -1, generation, epoch);
 
 reschedule:
 	if (!READ_ONCE(chain_stopping) && smp_load_acquire(&patch_ready) &&
-	    smp_load_acquire(&chain_swapped))
-		queue_delayed_work(system_wq, &chain_work,
-				   msecs_to_jiffies(CHAIN_POLL_MS));
+	    smp_load_acquire(&chain_swapped)) {
+		/*
+		 * 立即重建请求由事件路径置位：本 work 正在运行时，外部 mod_ 排队的
+		 * 0 延迟项会在这里被改写；改用标志判断，避免把即时重建吞成 1 秒轮询。
+		 */
+		unsigned long delay = msecs_to_jiffies(CHAIN_POLL_MS);
+
+		if (READ_ONCE(chain_rebind_now)) {
+			WRITE_ONCE(chain_rebind_now, false);
+			delay = 0;
+		}
+		mod_delayed_work(system_wq, &chain_work, delay);
+	}
 }
 
 /* 厂商登记写入即失效旧绑定；返回后重建，漏触发由周期轮询兜底。 */
@@ -896,10 +942,14 @@ static int ctn_registry_entry(struct kretprobe_instance *instance, struct pt_reg
 
 	(void)instance;
 	(void)regs;
+	/* 卸载/停止窗口内不再排队，避免 work 结构体在模块释放后仍被重排。 */
+	if (READ_ONCE(chain_stopping))
+		return 0;
 	raw_spin_lock_irqsave(&chain_lock, flags);
 	chain_epoch++;
 	raw_spin_unlock_irqrestore(&chain_lock, flags);
-	queue_delayed_work(system_wq, &chain_work, 0);
+	WRITE_ONCE(chain_rebind_now, true);
+	mod_delayed_work(system_wq, &chain_work, 0);
 	return 0;
 }
 
@@ -907,8 +957,10 @@ static int ctn_registry_return(struct kretprobe_instance *instance, struct pt_re
 {
 	(void)instance;
 	(void)regs;
-	if (!READ_ONCE(chain_stopping))
-		queue_delayed_work(system_wq, &chain_work, 0);
+	if (!READ_ONCE(chain_stopping)) {
+		WRITE_ONCE(chain_rebind_now, true);
+		mod_delayed_work(system_wq, &chain_work, 0);
+	}
 	return 0;
 }
 
@@ -918,9 +970,11 @@ static void ctn_registry_probe_monitor(void)
 
 	if (missed != READ_ONCE(registry_probe_seen)) {
 		WRITE_ONCE(registry_probe_seen, missed);
-		/* 漏触发只是失去即时失效，周期轮询仍会重建绑定。 */
-		pr_warn_ratelimited("ctn_patch: registry probe missed %lu; poll refresh covers\n",
+		/* 漏触发意味着旧绑定可能不在新登记表里：立刻重建，不等轮询。 */
+		pr_warn_ratelimited("ctn_patch: registry probe missed %lu; rebuilding now\n",
 				    missed);
+		WRITE_ONCE(chain_rebind_now, true);
+		mod_delayed_work(system_wq, &chain_work, 0);
 	}
 }
 
@@ -1179,7 +1233,7 @@ static void ctn_chain_sched_hook(void *unused, bool preempt,
 		view.pid = READ_ONCE(prev->pid);
 		view.tgid = READ_ONCE(prev->tgid);
 		memcpy(view.comm, prev->comm, sizeof(view.comm));
-		if (ctn_chain_match(&config, &snap, &view, generation, epoch, true)) {
+		if (ctn_chain_match_slot(&config, &snap, &view, i, generation, epoch, true)) {
 			matched[i] = true;
 			is_prev[i] = true;
 			tasks[i] = prev;
@@ -1189,7 +1243,7 @@ static void ctn_chain_sched_hook(void *unused, bool preempt,
 		view.pid = READ_ONCE(next->pid);
 		view.tgid = READ_ONCE(next->tgid);
 		memcpy(view.comm, next->comm, sizeof(view.comm));
-		if (ctn_chain_match(&config, &snap, &view, generation, epoch, true)) {
+		if (ctn_chain_match_slot(&config, &snap, &view, i, generation, epoch, true)) {
 			matched[i] = true;
 			is_prev[i] = false;
 			tasks[i] = next;
@@ -1222,6 +1276,9 @@ static void ctn_chain_sched_hook(void *unused, bool preempt,
 			atomic_set(&status_addr[i], sample.running);
 			if (!is_prev[i])
 				WRITE_ONCE(cpu_core_addr[i], sample.cpu);
+		} else if (sample.end_ns && sample.end_ns != READ_ONCE(end_ns_addr[i])) {
+			/* 时钟倒退分支：不累计，但必须把重设的基准写回，否则会一直卡住。 */
+			WRITE_ONCE(end_ns_addr[i], sample.end_ns);
 		}
 	}
 	raw_spin_unlock_irqrestore(chb_lock_addr, flags_chb);
@@ -1239,8 +1296,12 @@ static int ctn_control_set(const char *value, const struct kernel_param *kp)
 		len--;
 	if (len != 4 || strncmp(value, "stop", 4))
 		return -EOPNOTSUPP;
-	if (!chain_swapped)
+	/* 与 try_patch/swap_in 共用 patch_lock，避免把正在激活的链路误判为已停止。 */
+	mutex_lock(&patch_lock);
+	if (!chain_swapped) {
+		mutex_unlock(&patch_lock);
 		return 0;
+	}
 	WRITE_ONCE(chain_stopping, true);
 	cancel_delayed_work_sync(&chain_work);
 	/* 从未注册成功的探针不反注册：内核虽容忍，语义上不该发生。 */
@@ -1250,6 +1311,12 @@ static int ctn_control_set(const char *value, const struct kernel_param *kp)
 	}
 	ret = ctn_chain_swap_out();
 	WRITE_ONCE(chain_stopping, false);
+	if (ret) {
+		/* 停止失败时链路仍保持已交换状态；重新挂起周期刷新，避免绑定冻结。 */
+		WRITE_ONCE(chain_rebind_now, true);
+		mod_delayed_work(system_wq, &chain_work, 0);
+	}
+	mutex_unlock(&patch_lock);
 	return ret;
 }
 
@@ -1388,7 +1455,8 @@ static ssize_t ctn_write(struct file *file, const char __user *ubuf,
 	chain_config = next_config;
 	chain_generation++;
 	raw_spin_unlock_irqrestore(&chain_lock, flags);
-	queue_delayed_work(system_wq, &chain_work, 0);
+	WRITE_ONCE(chain_rebind_now, true);
+	mod_delayed_work(system_wq, &chain_work, 0);
 	pr_info_ratelimited("ctn_patch: names [%s] [%s]\n", names[0], names[1]);
 	*ppos = count;
 	ret = count;
@@ -1521,7 +1589,10 @@ static int ctn_try_patch(void)
 	 * swap 内部任何失败都会恢复厂商回调并复核。
 	 */
 	ctn_chain_config_defaults();
-	if (ctn_chain_resolve_objects()) {
+	if (!smp_load_acquire(&pid_display_available)) {
+		/* 没有登记表读取能力时不能移除厂商回调，否则既无绑定也不计时。 */
+		pr_warn("ctn_patch: PID source unavailable; CTN chain not swapped (legacy matching kept)\n");
+	} else if (ctn_chain_resolve_objects()) {
 		pr_warn("ctn_patch: CTN chain objects unavailable; legacy matching kept\n");
 	} else if (ctn_chain_swap_in()) {
 		pr_err("ctn_patch: CTN chain swap failed; legacy matching kept\n");
@@ -1533,11 +1604,13 @@ static int ctn_try_patch(void)
 		registry_probe.maxactive = 8;
 		if (!register_kretprobe(&registry_probe)) {
 			chain_probe_on = true;
-			queue_delayed_work(system_wq, &chain_work, 0);
+			WRITE_ONCE(chain_rebind_now, true);
+			mod_delayed_work(system_wq, &chain_work, 0);
 		} else {
 			/* 探针注册失败只失去即时失效；周期轮询仍然重建绑定。 */
 			pr_warn("ctn_patch: registry probe unavailable; poll refresh only\n");
-			queue_delayed_work(system_wq, &chain_work, 0);
+			WRITE_ONCE(chain_rebind_now, true);
+			mod_delayed_work(system_wq, &chain_work, 0);
 		}
 		pr_info("ctn_patch: CTN chain active (official pid/tgid binding)\n");
 	}
@@ -1605,6 +1678,11 @@ static void __exit ctn_patch_exit(void)
 	WRITE_ONCE(stopping, true);
 	smp_store_release(&patch_ready, false);
 	WRITE_ONCE(chain_stopping, true);
+	/* 先反注册探针，防止在途 entry 再次排队；再取消已挂起的 work。 */
+	if (chain_probe_on) {
+		unregister_kretprobe(&registry_probe);
+		chain_probe_on = false;
+	}
 	cancel_delayed_work_sync(&probe_work);
 	cancel_delayed_work_sync(&chain_work);
 	/*
@@ -1613,16 +1691,14 @@ static void __exit ctn_patch_exit(void)
 	 */
 	if (chain_swapped && ctn_chain_swap_out())
 		pr_err("ctn_patch: chain swap_out failed during unload\n");
-	if (chain_probe_on) {
-		unregister_kretprobe(&registry_probe);
-		chain_probe_on = false;
-	}
 	/* Never hold patch_lock across proc_remove: it drains blocked callbacks. */
 	if (name_entry) {
 		proc_remove(name_entry);
 		name_entry = NULL;
 	}
 	mutex_lock(&patch_lock);
+	/* 拿锁后再清一次：写名/停止路径可能在前面的 cancel 之后重排了 work。 */
+	cancel_delayed_work_sync(&chain_work);
 	if (patched) {
 		for (i = 0; i < CT_NUM; i++) {
 			/* The private vmap alias remains mapped and the vendor stays pinned. */
@@ -1658,7 +1734,7 @@ module_exit(ctn_patch_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Turbo");
 MODULE_DESCRIPTION("Add /proc/game_opt/task_boost/critical_task_name for verified Oplus 6.1 game_opt");
-MODULE_VERSION("3.4");
+MODULE_VERSION("3.5");
 MODULE_INFO(ctn_profile, CTN_PROFILE_ID);
 MODULE_INFO(ctn_build_id, CTN_BUILD_ID);
 MODULE_SOFTDEP("pre: " VICTIM_MODULE);

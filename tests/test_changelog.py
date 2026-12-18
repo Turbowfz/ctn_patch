@@ -18,7 +18,7 @@ assert SPEC and SPEC.loader
 GEN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GEN)
 EXPECTED = [
-    ("v3.4", 34), ("v3.3", 33), ("v3.2", 32), ("v3.1", 31), ("v3.0", 30), ("v2.2", 22), ("v2.1", 21), ("v2.0", 20),
+    ("v3.5", 35), ("v3.4", 34), ("v3.3", 33), ("v3.2", 32), ("v3.1", 31), ("v3.0", 30), ("v2.2", 22), ("v2.1", 21), ("v2.0", 20),
     *((f"v1.{minor}", 10 + minor) for minor in range(9, -1, -1)),
 ]
 PACKAGE_HEADER = re.compile(r"CTN Patch (v[0-9]+\.[0-9]+)（versionCode ([0-9]+)）更新日志")
@@ -49,7 +49,7 @@ class ChangelogTests(unittest.TestCase):
             bullets.append(line)
         self.assertTrue(1 <= len(bullets) <= 4)
         self.assertEqual(headings, EXPECTED)
-        self.assertEqual(len({version for version, _ in headings}), 18)
+        self.assertEqual(len({version for version, _ in headings}), 19)
 
     def test_root_complete_unique_descending_concise_history(self):
         self.assertTrue(SOURCE.startswith("# 更新日志\n\n"))
@@ -74,7 +74,7 @@ class ChangelogTests(unittest.TestCase):
         package = (REPO / "magisk/changelog.txt").read_bytes()
         update = (REPO / "update-changelog.md").read_bytes()
         self.assertEqual(package, GEN.render_package_changelog(parsed).encode("utf-8"))
-        self.assertEqual(update, GEN.render_update_changelog(parsed, "v3.4").encode("utf-8"))
+        self.assertEqual(update, GEN.render_update_changelog(parsed, "v3.5").encode("utf-8"))
         self.assert_sections(package.decode("utf-8"), PACKAGE_HEADER)
 
     def test_update_contains_only_requested_current_section(self):
@@ -89,7 +89,7 @@ class ChangelogTests(unittest.TestCase):
 
     def test_current_no_manual_configuration_and_historical_override_is_past_only(self):
         parsed = GEN.parse_changelog(SOURCE)
-        current = "\n".join(parsed["v3.4"].bullets)
+        current = "\n".join(parsed["v3.5"].bullets)
         self.assertIn("功能与 v3.3 相同", current)
         self.assertIn("141 仍仅静态校验", current)
         self.assertIn("当时支持本地覆盖（已移除）", "\n".join(parsed["v1.1"].bullets))
@@ -134,13 +134,13 @@ class ChangelogTests(unittest.TestCase):
                 GEN.parse_changelog(SOURCE.replace(marker, marker + addition, 1))
 
     def test_future_versions_must_follow_same_concise_contract(self):
-        future = ("# 更新日志\n\n## v3.5（versionCode 35）\n\n- 简短新版本要点。\n\n"
+        future = ("# 更新日志\n\n## v3.6（versionCode 36）\n\n- 简短新版本要点。\n\n"
                   + SOURCE.removeprefix("# 更新日志\n\n"))
         parsed = GEN.parse_changelog(future)
-        self.assertEqual(len(parsed), 19)
-        self.assertEqual(next(iter(parsed)), "v3.5")
-        self.assertEqual(parsed["v3.5"].version_code, 35)
-        self.assertTrue(GEN.render_package_changelog(parsed).startswith("CTN Patch v3.5（versionCode 35）更新日志\n\n"))
+        self.assertEqual(len(parsed), 20)
+        self.assertEqual(next(iter(parsed)), "v3.6")
+        self.assertEqual(parsed["v3.6"].version_code, 36)
+        self.assertTrue(GEN.render_package_changelog(parsed).startswith("CTN Patch v3.6（versionCode 36）更新日志\n\n"))
 
     def test_extract_section_keeps_legacy_boundary_and_missing_behavior(self):
         text = "## v1.10（versionCode 110）\n\n- 不应匹配。\n\n## v1.1（versionCode 11）\n\n- 所选版本。\n"
@@ -197,8 +197,8 @@ class GeneratorCLITests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.generate(argv)
                 self.assertEqual(re.findall(r"^## .+$", self.update.read_text(encoding="utf-8"), re.M), ["## v2.2（versionCode 22）"])
-                self.assertTrue(self.package.read_text(encoding="utf-8").startswith("CTN Patch v3.4（versionCode 34）更新日志\n\n"))
-                self.assertEqual(len(re.findall(r"^CTN Patch ", self.package.read_text(encoding="utf-8"), re.M)), 18)
+                self.assertTrue(self.package.read_text(encoding="utf-8").startswith("CTN Patch v3.5（versionCode 35）更新日志\n\n"))
+                self.assertEqual(len(re.findall(r"^CTN Patch ", self.package.read_text(encoding="utf-8"), re.M)), 19)
 
     def test_unknown_or_unsupported_target_rejected_before_output_touch(self):
         for target in ("v9.9", "v1.10", "not-a-version"):
